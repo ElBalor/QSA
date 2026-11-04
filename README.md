@@ -3,7 +3,7 @@
 
 [![PyPI](https://img.shields.io/badge/pip%20install-qsa--attention-blue)](https://pypi.org/project/qsa-attention/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22250418.svg)](https://doi.org/10.5281/zenodo.22250418)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23117793.svg)](https://doi.org/10.5281/zenodo.23117793)
 
 **QSA** is a drop-in replacement for softmax attention that lifts the real probability simplex into complex projective space **CP^{n-1}**. By preserving phase information, QSA unlocks **constructive and destructive interference**, **native subtractive logic**, and **antisymmetric relational encoding** — capabilities impossible for softmax.
 
@@ -158,8 +158,8 @@ When phases align (Δφ ≈ 0): constructive interference. When opposed (Δφ �
       author={Heylel Yaka},
       year={2026},
       publisher={Zenodo},
-      doi={10.5281/zenodo.22250418},
-      url={https://doi.org/10.5281/zenodo.22250418}
+      doi={10.5281/zenodo.23117793},
+      url={https://doi.org/10.5281/zenodo.23117793}
 }
 ```
 
