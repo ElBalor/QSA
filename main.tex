@@ -13,6 +13,7 @@
 \usepackage{xcolor}
 \usepackage{cite}
 \usepackage[margin=1in]{geometry}
+\newtheorem{proposition}{Proposition}
 
 % === Code listing style ===
 \definecolor{codegreen}{rgb}{0,0.6,0}
@@ -618,6 +619,122 @@ def train_step(model, batch, optimizer):
 \end{lstlisting}
 
 % ==================================================
+\section{Tag-Addressed Memory and Grouped Complex Attention}
+\label{sec:v03}
+
+This section records the additions made to the reference implementation after
+the original derivation. Nothing in Sections 1--8 is changed: the interference
+matrix, the $\mathbb{C}\mathbb{P}^{n-1}$ normalisation, the coherent
+superposition and the Born readout are untouched. What is added is the
+surrounding machinery a long-lived model needs --- a normaliser that respects
+the geometry, an attention whose key set is \emph{[memory ; present]}, and a
+grouped-query form that can be bolted onto a frozen backbone.
+
+\subsection{Why the normaliser must be an RMS norm}
+
+$\mathrm{LayerNorm}$ subtracts a per-feature mean. On
+$\mathbb{C}\mathbb{P}^{n-1}$ that is a translation: it moves the origin and
+rotates the whole state off its ray, destroying both the per-channel arguments
+--- which are precisely what the Hermitian score reads --- and the magnitude
+ratios between channels. RMS normalisation divides by one positive real scalar
+per token, which is a dilation and therefore leaves the ray intact.
+
+\begin{proposition}[Commutation with the phase rotation]
+\label{prop:commute}
+Let $s(z)= \big(\frac{1}{d}\sum_c |z_c|^2 + \epsilon\big)^{1/2}\in\mathbb{R}_{>0}$
+and let $R_\phi$ be any per-channel unit-modulus rotation. Then
+$R_\phi(z/s(z)) = R_\phi(z)/s(z)$, and $s(R_\phi z) = s(z)$.
+\end{proposition}
+\begin{proof}
+$|(R_\phi z)_c| = |z_c|$ because each diagonal entry has modulus one, so
+$s(R_\phi z)=s(z)$. Scaling by a positive real commutes with a diagonal
+unitary. Hence $R_\phi(z/s) = (R_\phi z)/s = R_\phi z / s(R_\phi z)$.
+\end{proof}
+
+The gain is applied \emph{after} the division and is complex-valued, so it is an
+element of the same dilation--rotation group and cannot move a channel off its
+axis beyond the intended rotation. Initialised to $(\mathbf{1}, \mathbf{0})$, it
+starts as the identity.
+
+The property matters operationally: a state may be normalised before or after
+being phase-stamped without changing the phase geometry, which is what allows
+the same operator to be used at write time and at replay time with no
+train/eval skew.
+
+\subsection{Attention over an eternal memory}
+
+\emph{Memory-QSA} changes exactly two things about the attention of Section 3.
+First, every query and key is rotated by the tag phase of its own absolute tag,
+so the Hermitian score depends on $\Delta t$ alone. Second, the key set becomes
+$[\text{memory} ; \text{present window}]$: entries already in the store are
+phase-stamped on disk and only need their stored resonance phase applied,
+while the present window is stamped on the fly.
+
+The causal mask covers the present window only. Memory is, by definition, in the
+past, so masking it would be an error rather than a conservatism. The forward
+pass returns, alongside the output, a \emph{pending} record --- raw keys and
+values plus the key-side resonance phase --- which is what the caller commits
+to the store after the step. Nothing is written implicitly.
+
+Two invariants hold this together, and both are easy to violate silently:
+\begin{enumerate}
+  \item \textbf{Pending is per KV head.} The record must be taken before the
+        key/value heads are fanned out across query groups. Taking it after
+        multiplies the stored head count by the group size, and the store
+        quietly acquires a shape the next read cannot interpret.
+  \item \textbf{Memory heads are shared like window heads.} A stored head set
+        of size $n_{kv}$ must be expanded across query groups before it is
+        concatenated with a window of size $n_{h}$, or the two sets cannot be
+        concatenated at all.
+\end{enumerate}
+
+\subsection{Grouped complex attention and the frozen retrofit}
+
+Grouped-query attention assigns $n_{kv}\le n_{h}$ key/value heads, each shared
+across $n_{h}/n_{kv}$ query heads, shrinking the cache while the phase geometry
+stays per-query. The score is the Born readout
+
+\begin{equation}
+  A_{ij} \;=\; \frac{1}{\sqrt{d_k}}\,\big|\langle \tilde q_i, \tilde k_j\rangle\big|^2 ,
+\end{equation}
+
+and values are summed coherently before the real part is read out. With
+$n_{kv}=n_{h}$ the construction reduces to plain complex multi-head attention.
+
+For retrofit onto a frozen pretrained decoder, the adapter reads the layer's
+hidden states, runs them through norm $\to$ complex GQA $\to$ gate neuron $\to$
+projection, and adds the result back.
+
+\begin{proposition}[The graft is the identity at step zero]
+\label{prop:zeroinit}
+If the adapter's output projection has zero weight and zero bias, then for every
+input the added branch contributes exactly $\mathbf{0}$.
+\end{proposition}
+\begin{proof}
+The branch output is $W_{\text{out}}\,g(h) + b_{\text{out}}$ with
+$W_{\text{out}}=0$ and $b_{\text{out}}=0$, hence $\mathbf{0}$ regardless of the
+preceding layers.
+\end{proof}
+
+This is the whole point of the retrofit. The pretrained model is not converted
+into a complex model and asked to survive; it never moves, and a complex path is
+attached to it. Consequently the graft must also be placed on the base layer's
+device and dtype --- grafting a model that is already resident on an accelerator
+is the normal case, and a fresh branch constructed on the CPU will fail on the
+first forward pass.
+
+\subsection{Verification}
+
+The reference implementation ships 41 tests. The fourteen added with this
+section check, among other things: commutation of the norm with the rotation and
+preservation of channel arguments; an empty store reproducing the no-store path
+exactly; memory columns remaining visible under a causal mask while the present
+window stays causal; the pending record carrying $n_{kv}$ rather than $n_{h}$
+heads; grouped keys not being double-counted in the store; $n_{kv}=n_{h}$
+reproducing plain complex multi-head attention to $10^{-6}$; the adapter being
+exactly zero at step zero; and grafting followed by unwrapping leaving the
+frozen model's output unchanged.
+
 \section{Defenses Against Peer Review}
 % ==================================================
 

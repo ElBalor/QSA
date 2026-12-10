@@ -7,8 +7,13 @@ from .heads import LogBornHead, ComplexClassifierHead
 from .graft import ExpandedComplexLinear, zero_frozen_gradients
 from .baseline import SoftmaxAttention, SoftmaxDecoderBlock
 from .model import QSAReferenceLM, QSAConfig
+from .norm import ComplexRMSNorm, RealRMSNorm, complex_rms
+from .memory import MemoryQSA, NematronBlock
+from .complex_gqa import (ComplexGQA, ComplexQSAAdapter, ComplexGraftLayer,
+                          apply_complex_graft, unwrap_complex_graft,
+                          complex_parameters, default_neuron)
 
-__version__ = "0.2.0"
+__version__ = "0.3.5"
 __author__ = "Heylel Yaka (Eric Heylel Danjuma Yaka)"
 __description__ = (
     "Quantum Self-Attention: complex projective attention with constructive "
@@ -33,5 +38,17 @@ __all__ = [
     "SoftmaxDecoderBlock",
     "QSAReferenceLM",
     "QSAConfig",
+    "ComplexRMSNorm",
+    "RealRMSNorm",
+    "complex_rms",
+    "MemoryQSA",
+    "NematronBlock",
+    "ComplexGQA",
+    "ComplexQSAAdapter",
+    "ComplexGraftLayer",
+    "apply_complex_graft",
+    "unwrap_complex_graft",
+    "complex_parameters",
+    "default_neuron",
     "__version__",
 ]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qsa-attention"
-version = "0.2.0"
+version = "0.3.5"
 authors = [
   { name="Heylel Yaka" },
 ]
@@ -20,7 +20,12 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.0.0",
+    "mirror-dimension>=0.3.0",
 ]
+
+[project.optional-dependencies]
+# ComplexQSAAdapter's default gate neuron lives in a separate distribution.
+neuron = ["elbalor-neuron>=0.2.0"]
 
 [project.urls]
 "Paper" = "https://doi.org/10.5281/zenodo.22250418"
@@ -29,3 +34,6 @@ dependencies = [
 
 [tool.setuptools]
 packages = ["qsa"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
