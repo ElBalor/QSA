@@ -159,6 +159,35 @@ Honest scope: in the Jervis retrofit the diary **augments** the complex path
 beside the frozen backbone's own KV cache — it does not yet replace that
 cache. Full replacement is the named next step.
 
+#### 0.3.6 — diary commit fix (the default from `pip install qsa-attention`)
+
+In 0.3.5 the resonance phase written to the diary was transposed
+(`(Hkv, T, dh)` instead of the diary layout `(T, Hkv, dh)`), so
+`EternalMemory.append` raised on shape and the graft layer swallowed the
+error — forwards ran, but the diary silently never grew. **0.3.6 fixes the
+layout** (`theta_res[0].contiguous()`, no extra permute). No API change:
+a fresh `pip install qsa-attention` now commits every turn to the diary,
+reads it back next forward, and merges cleanly with any Hugging Face
+backbone + NecroGraft graft — the pretrained base, the folded linear graft,
+and the complex adapters all ship in one folder, and `unwrap_complex_graft`
+returns a plain real checkpoint any runtime can open.
+
+**Proof (measured, source-tree, CPU):**
+
+- QSA test suite: **43 passed** post-fix.
+- Diary-in-layer: `pending` shape `(6, 2, 8)`; diary read joins attention
+  (`memory=6`); output moved maxdiff **5.98e-01** vs no-diary (not static).
+- On a real cached `Qwen/Qwen2.5-0.5B-Instruct` with the graft attached:
+  diary grew **0 → 19 → 39** entries over two generate turns, and
+  save→reload round-trips exactly (**39 == 39**).
+- Eternal KV / tag RoPE underneath: de-rotation recovers raw K/V at
+  **2.38e-07** max err; `truncate` re-stamps exactly (**3.10e-06**); RoPE
+  rotate→inverse is identity incl. tag 39999 (**1.19e-07**); Hermitian
+  product fp64 exact (**8.88e-16**).
+- Default behaviour unchanged and additive: `memory=None` is the old path;
+  the adapter output projection is zero-init, so step 0 is bit-identical
+  to the frozen pretrained model.
+
 ```python
 from qsa import ComplexLinear, ExpandedComplexLinear, zero_frozen_gradients
 
@@ -209,7 +238,7 @@ d_model=16, 4 heads — QSA 99.83% vs softmax 97.80% at full scale in the paper)
 
 ```bash
 pip install pytest
-python -m pytest tests/ -q      # 41 tests
+python -m pytest tests/ -q      # 43 tests
 ```
 
 Covering: Hermitian product equivalence to complex multiplication, causal

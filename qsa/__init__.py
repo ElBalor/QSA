@@ -13,7 +13,7 @@ from .complex_gqa import (ComplexGQA, ComplexQSAAdapter, ComplexGraftLayer,
                           apply_complex_graft, unwrap_complex_graft,
                           complex_parameters, default_neuron)
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"
 __author__ = "Heylel Yaka (Eric Heylel Danjuma Yaka)"
 __description__ = (
     "Quantum Self-Attention: complex projective attention with constructive "

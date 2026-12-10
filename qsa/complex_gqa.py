@@ -114,17 +114,20 @@ class ComplexGQA(nn.Module):
         qr, qi = self.rope.rotate_tag_only(qr, qi, tags)
         kr, ki = self.rope.rotate_tag_only(kr, ki, tags)
 
-        # resonance phase read off the pre-rotation key argument, for the diary
+        # Resonance phase read off the (already tag-rotated) key argument,
+        # for the diary. kr/ki here are (B, Hkv, T, dh); permuting to
+        # (B, T, Hkv, dh) puts row 0 in the diary layout (T, n_head, head_dim)
+        # directly -- NO further transpose (an extra permute(1,0,2) shipped
+        # (Hkv, T, dh), which made EternalMemory.append raise on shape and
+        # ComplexGraftLayer silently swallow it, so the diary never grew).
         theta_res = self.rope.resonance(
-            kr.permute(0, 2, 1, 3), ki.permute(0, 2, 1, 3))  # (B,Hkv,T,dh)
-        # _split layouts are (B,T,Hkv,dh): row 0 is already the diary's
-        # (T, n_head, head_dim). theta_res came from the permuted layout.
+            kr.permute(0, 2, 1, 3), ki.permute(0, 2, 1, 3))  # (B,T,Hkv,dh)
         self.pending = {
             "k_r": raw_k[0][0].contiguous(),
             "k_i": raw_k[1][0].contiguous(),
             "v_r": raw_v[0][0].contiguous(),
             "v_i": raw_v[1][0].contiguous(),
-            "res_phase": theta_res[0].permute(1, 0, 2).contiguous(),
+            "res_phase": theta_res[0].contiguous(),
         }
 
         # Grouped-query: share each KV head across its query group.
