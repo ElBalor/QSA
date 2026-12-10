@@ -50,7 +50,7 @@ class ComplexGQA(nn.Module):
     """
 
     def __init__(self, d_model, n_heads, n_kv_heads=None, dropout=0.0,
-                 base=10000.0, causal=True):
+                 base=10000.0, causal=True, memory_window=None):
         super().__init__()
         if d_model % n_heads:
             raise ValueError("d_model must divide by n_heads")
@@ -62,6 +62,16 @@ class ComplexGQA(nn.Module):
         self.group = n_heads // self.n_kv_heads
         self.head_dim = d_model // n_heads
         self.causal = causal
+        # Hot-read bound: how many of the newest diary entries join each
+        # forward as extra attention columns. The diary itself is the
+        # persistent store (bounded by max_entries, saved to disk, every
+        # entry tag-addressable); this only bounds the per-step read, which
+        # is what keeps a long training run's attention cost flat instead
+        # of growing with every committed entry. ``None`` = read the whole
+        # diary (the 0.3.5/0.3.6 behaviour, kept for tiny diaries and
+        # backwards compatibility); callers that train or serve long
+        # conversations must pass a window -- Jervis passes 1024.
+        self.memory_window = memory_window
         self.dropout = nn.Dropout(dropout)
 
         kv_dim = self.n_kv_heads * self.head_dim
@@ -146,7 +156,14 @@ class ComplexGQA(nn.Module):
 
         n_mem = 0
         if memory is not None and getattr(memory, "size", 0):
-            mk_r, mk_i, _mres, mv_r, mv_i, _mtags = memory.recent(memory.size)
+            # Hot read: the newest ``memory_window`` entries only. Scores are
+            # (B, H, T, T + n_mem), so reading the whole diary made every
+            # step costlier than the last until the allocator died -- the
+            # diary growing unboundedly per forward IS the memory design
+            # (it persists on disk); the per-step read must stay bounded.
+            n_read = (memory.size if self.memory_window is None
+                      else min(memory.size, int(self.memory_window)))
+            mk_r, mk_i, _mres, mv_r, mv_i, _mtags = memory.recent(n_read)
             # diary stores KV heads tag-rotated; share across query groups
             def _diary(t):
                 t = t.float().to(x.device).permute(1, 0, 2).unsqueeze(0)  # (1,Hkv,Nm,dh)
@@ -190,9 +207,18 @@ class ComplexGQA(nn.Module):
 
 
 def _entropy(weights):
+    """Mean entropy of the attention weights, computed in chunks along the
+    query axis and under no_grad. The naive form materialised a second
+    full-size copy of ``weights`` (``p.log()``) inside a forward that had
+    already allocated the scores -- on a long diary read that copy alone
+    was the OOM. Chunking keeps the stat's own footprint at one query row."""
     with torch.no_grad():
-        p = weights.clamp_min(1e-9)
-        return float((-(p * p.log()).sum(-1)).mean())
+        total, n = 0.0, 0
+        for w in weights.chunk(8, dim=-2):
+            p = w.clamp_min(1e-9)
+            total += float((-(p * p.log()).sum(-1)).mean()) * w.size(-2)
+            n += w.size(-2)
+        return total / max(n, 1)
 
 
 def default_neuron(d_model):
@@ -222,11 +248,11 @@ class ComplexQSAAdapter(nn.Module):
     """
 
     def __init__(self, d_model, n_heads, n_kv_heads=None, dropout=0.05,
-                 base=10000.0, neuron=None):
+                 base=10000.0, neuron=None, memory_window=None):
         super().__init__()
         self.norm = nn.LayerNorm(d_model)
         self.gqa = ComplexGQA(d_model, n_heads, n_kv_heads, dropout=dropout,
-                              base=base)
+                              base=base, memory_window=memory_window)
         self.neuron = neuron if neuron is not None else default_neuron(d_model)
         self.out = nn.Linear(d_model, d_model)
         nn.init.zeros_(self.out.weight)
@@ -267,19 +293,29 @@ class ComplexGraftLayer(nn.Module):
     """Wraps a frozen ``transformers`` decoder layer, adds the complex path."""
 
     def __init__(self, base_layer, d_model, n_heads, n_kv_heads=None,
-                 neuron=None):
+                 neuron=None, memory_window=None):
         super().__init__()
         self.base = base_layer
         for p in self.base.parameters():
             p.requires_grad_(False)
         self.adapter = ComplexQSAAdapter(d_model, n_heads, n_kv_heads,
-                                        neuron=neuron)
+                                        neuron=neuron,
+                                        memory_window=memory_window)
+        # Backwards-compatible knob: callers and persisted grafts read it
+        # back off the layer. Default covers the training case; a caller
+        # that attaches a tiny diary may set it to None for a full read.
+        self.memory_window = memory_window
         # Eternal KV diary for this layer (mirror_dimension.EternalMemory).
         # None = no persistent memory (previous behaviour). The trainer and
         # the loader attach one; every forward then reads the diary and
         # commits its pending KV write after the step.
         self.memory = None
         self.pending = None
+        # While True, forwards still READ the diary but never commit to it.
+        # The trainer sets this around eval/probe forwards: scoring the
+        # held-out set must measure the model, not grow its memory with
+        # validation batches (which also evicted real entries at the cap).
+        self.commit_enabled = True
 
     def __getattr__(self, name):
         """Delegate layer metadata (attention_type, rotary_emb, ...) to base.
@@ -303,13 +339,23 @@ class ComplexGraftLayer(nn.Module):
         # Commit this step's KV to the Eternal diary (batch-shared, row 0,
         # exactly the library contract). Bounded: retire oldest entries
         # rather than raising mid-run.
-        if memory is not None and self.pending:
+        if memory is not None and self.pending and self.commit_enabled:
             try:
                 p = self.pending
                 need = p["k_r"].shape[0]
-                if getattr(memory, "size", 0) + need > memory.max_entries:
-                    memory.truncate(max(0, memory.max_entries - need))
-                if memory.size + need <= memory.max_entries:
+                cap = memory.max_entries
+                size = memory.size
+                if size + need > cap:
+                    # Amortized compaction: drop to 75% of capacity in one
+                    # truncate instead of re-stamping the whole diary on
+                    # every forward past the bound. Oldest entries retire;
+                    # survivors keep their payloads exactly (truncate
+                    # re-stamps tags with the compensating rotation).
+                    keep = max(0, int(cap * 0.75) - need)
+                    if keep < size:
+                        memory.truncate(keep)
+                        size = memory.size
+                if size + need <= cap:
                     memory.append(p["k_r"], p["k_i"], p["v_r"], p["v_i"],
                                   p.get("res_phase"))
             except Exception:
@@ -325,8 +371,15 @@ def _blocks(model):
 
 
 def apply_complex_graft(model, d_model, n_heads, n_kv_heads=None,
-                        num_upper_layers=4, neuron=None):
-    """Attach the complex path to the top N decoder layers, frozen underneath."""
+                        num_upper_layers=4, neuron=None, memory_window=None):
+    """Attach the complex path to the top N decoder layers, frozen underneath.
+
+    ``memory_window`` bounds how many of the newest Eternal KV diary entries
+    each grafted layer reads per forward (None = whole diary, the pre-0.3.7
+    behaviour). Any caller whose diary grows without bound -- training, or
+    a long-lived chat -- must pass one, or attention cost grows with every
+    committed entry until the allocator dies.
+    """
     blocks = _blocks(model)
     if blocks is None:
         raise AttributeError("no decoder layer list found (model.model.layers)")
@@ -335,7 +388,8 @@ def apply_complex_graft(model, d_model, n_heads, n_kv_heads=None,
     for idx in chosen:
         base = blocks[idx]
         layer = ComplexGraftLayer(base, d_model, n_heads, n_kv_heads,
-                                  neuron=neuron)
+                                  neuron=neuron,
+                                  memory_window=memory_window)
         # Grafting a model that is already on the GPU is the normal case; the
         # new branch has to land where the frozen one lives.
         #

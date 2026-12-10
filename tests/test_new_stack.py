@@ -211,6 +211,60 @@ def test_n7_graft_and_unwrap():
     assert torch.allclose(model(x), before, atol=1e-6)
 
 
+def test_n8_memory_window_bounds_the_hot_read():
+    """A growing diary must not grow the per-step attention cost.
+
+    Regression: ComplexGQA read ``memory.recent(memory.size)`` -- the WHOLE
+    diary -- every forward, so scores were (B,H,T,T+Nm) with Nm growing on
+    every committed step until a real training run OOMed in epoch 2.
+    With memory_window set, stats['memory'] is capped at the window and
+    the diary itself still grows in full (it is the persistent store).
+    """
+    gqa = ComplexGQA(32, 4, n_kv_heads=2, dropout=0.0,
+                     memory_window=5).to(DEV).eval()
+    mem = EternalMemory(2, 8, max_entries=4096, device=DEV)
+    x = torch.randn(1, 4, 32, device=DEV)
+    with torch.no_grad():
+        for _ in range(6):
+            _, stats = gqa(x, memory=mem)
+            p = gqa.pending
+            mem.append(p["k_r"], p["k_i"], p["v_r"], p["v_i"],
+                       p.get("res_phase"))
+    assert mem.size == 24, f"diary should hold every commit, got {mem.size}"
+    assert stats["memory"] == 5, \
+        f"hot read must be capped at the window, got {stats['memory']}"
+
+    # Default (None) keeps the old whole-diary read bit-identical.
+    full = ComplexGQA(32, 4, n_kv_heads=2, dropout=0.0).to(DEV).eval()
+    full.load_state_dict(gqa.state_dict())
+    with torch.no_grad():
+        _, stats_full = full(x, memory=mem)
+    assert stats_full["memory"] == mem.size
+
+
+def test_n9_commit_can_be_suspended_for_eval():
+    """commit_enabled=False: forwards read the diary but never grow it, so
+    eval/probe passes measure the model without polluting its memory."""
+    model = _FakeModel().to(DEV)
+    wrapped = apply_complex_graft(model, d_model=32, n_heads=4,
+                                  num_upper_layers=1, neuron=nn.Identity(),
+                                  memory_window=8)
+    layer = wrapped[0]
+    mem = EternalMemory(4, 8, max_entries=64, device=DEV)
+    layer.memory = mem
+    x = torch.randn(1, 4, 32, device=DEV)
+    model.train()
+    model(x)
+    assert mem.size == 4, f"training forward should commit, got {mem.size}"
+    layer.commit_enabled = False
+    model.eval()
+    with torch.no_grad():
+        model(x)
+        model(x)
+    assert mem.size == 4, f"eval forwards must not commit, got {mem.size}"
+    unwrap_complex_graft(model)
+
+
 TESTS = [test_n1_norm_commutes_with_rotation,
          test_n2_norm_preserves_channel_arguments,
          test_n2b_real_rms_norm,
@@ -221,7 +275,9 @@ TESTS = [test_n1_norm_commutes_with_rotation,
          test_n5_complex_gqa,
          test_n5b_mha_equals_grouped_when_heads_match,
          test_n6_adapter_is_identity_at_step_zero,
-         test_n7_graft_and_unwrap]
+         test_n7_graft_and_unwrap,
+         test_n8_memory_window_bounds_the_hot_read,
+         test_n9_commit_can_be_suspended_for_eval]
 
 
 if __name__ == "__main__":

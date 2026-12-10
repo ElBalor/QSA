@@ -188,6 +188,43 @@ returns a plain real checkpoint any runtime can open.
   the adapter output projection is zero-init, so step 0 is bit-identical
   to the frozen pretrained model.
 
+#### 0.3.7 — bounded hot read: training no longer OOMs on a growing diary
+
+0.3.6 read the **whole** diary back on every forward
+(`memory.recent(memory.size)`), so attention cost grew with every committed
+entry — `(B,H,T,T+Nm)` with `Nm` reaching tens of thousands after one
+epoch of SFT — until the allocator died mid-epoch-2 with a full 14.5 GiB
+reserved. **0.3.7 bounds the per-step read** with `memory_window`
+(`ComplexGQA`/`ComplexQSAAdapter`/`ComplexGraftLayer`/`apply_complex_graft`
+all accept it): only the newest `memory_window` entries join each forward
+as attention columns, while the diary itself keeps every entry, persists
+to disk, and stays tag-addressable via `gather(tags)`. `memory_window=None`
+keeps the old whole-diary read bit-identical (tiny diaries, backwards
+compat). Also in 0.3.7: **amortized compaction** (at the cap, one truncate
+down to 75% instead of re-stamping the diary every forward past the bound),
+a **`commit_enabled=False`** switch so eval/probe forwards read without
+growing the diary, and a **chunked entropy** stat that no longer
+materialises a second full-size copy of the attention weights.
+
+**Proof (measured, source-tree, CPU):**
+
+- QSA test suite: **45 passed** (43 prior + 2 regression tests).
+- `test_n8`: with `memory_window=5`, six commits grow the diary to **24**
+  entries while `stats["memory"]` stays capped at **5** every step; the
+  default `None` still reads all 24 (bit-identical legacy behaviour).
+- `test_n9`: `commit_enabled=False` freezes diary size across eval
+  forwards that still read the diary.
+
+Callers: pass the window wherever a diary grows without bound —
+`apply_complex_graft(..., memory_window=1024)` (Jervis trainer and
+`HFBrain` both do; the value ships inside `complex_graft.pt`).
+
+```python
+from qsa import apply_complex_graft
+wrapped = apply_complex_graft(model, d_model=896, n_heads=14, n_kv_heads=2,
+                              num_upper_layers=4, memory_window=1024)
+```
+
 ```python
 from qsa import ComplexLinear, ExpandedComplexLinear, zero_frozen_gradients
 
@@ -238,7 +275,7 @@ d_model=16, 4 heads — QSA 99.83% vs softmax 97.80% at full scale in the paper)
 
 ```bash
 pip install pytest
-python -m pytest tests/ -q      # 43 tests
+python -m pytest tests/ -q      # 45 tests
 ```
 
 Covering: Hermitian product equivalence to complex multiplication, causal
@@ -252,8 +289,10 @@ forward equivalence, greedy generation determinism for both twins — plus the
 arguments, an empty diary matching no diary at all, memory columns staying
 visible under a causal mask, `pending` being written per **KV** head, grouped
 keys not being double-counted in the diary, MHA ≡ GQA when the head counts match,
-the adapter being exactly the identity at step 0, and graft/unwrap leaving the
-frozen model's output unchanged.
+the adapter being exactly the identity at step 0, graft/unwrap leaving the
+frozen model's output unchanged, the `memory_window` hot-read bound capping
+per-step attention cost while the diary still grows in full, and
+`commit_enabled=False` letting eval forwards read without polluting memory.
 
 ---
 
