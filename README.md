@@ -130,7 +130,34 @@ hoping it survives — you are bolting a complex path onto a model that never
 moves. `apply_complex_graft` puts the new branch on the base layer's device and
 dtype, so grafting a model already on the GPU just works.
 
-### NecroGraft integration
+#### Eternal KV diary: persistent memory beside the standard KV cache
+
+`ComplexGraftLayer.memory` (since **0.3.5**, additive and backwards-compatible:
+`memory=None` is bit-identical to the old behaviour) makes each grafted layer
+carry a `mirror_dimension.EternalMemory` diary:
+
+- **Read, every forward:** the diary's stored keys/values join the local window
+  as extra attention columns (`[memory ; local window]` in `ComplexGQA`);
+  keys arrive tag-rotated, values de-rotated, and the causal mask covers only
+  the local window — memory is, by definition, in the past.
+- **Commit, every forward:** the raw (unrotated, ungrouped) KV of the step
+  (`self.pending`, per KV head) is appended to the diary under the next tag,
+  bounded by `max_entries`, and wrapped so a memory fault can never kill the
+  host forward.
+- **Persist:** diaries save as safetensors (`eternal_kv/layerNN.safetensors`)
+  inside the model folder and re-attach on load — continuity across restarts
+  without re-prefilling the conversation into the prompt.
+
+Versus a standard KV cache, which is one volatile per-process buffer bounded
+by the context window (discarded on restart; long conversations pay
+re-encoding every time), the diary is tag-addressed (`R_{-φ} = R_φ^H`, storage
+order irrelevant), restart-safe, and bounded by a volume size
+(`max_entries`, default 65,536): archived entries stay on disk and
+tag-recoverable via `gather(tags)`; only the live read window is bounded.
+
+Honest scope: in the Jervis retrofit the diary **augments** the complex path
+beside the frozen backbone's own KV cache — it does not yet replace that
+cache. Full replacement is the named next step.
 
 ```python
 from qsa import ComplexLinear, ExpandedComplexLinear, zero_frozen_gradients
